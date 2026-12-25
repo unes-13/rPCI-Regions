@@ -2,6 +2,13 @@
 rPCI-Regions : application web qui colorie les 13 régions du PCI sur un scanner abdominal.
 Modèle : Gort et al. 2026 (https://github.com/PieterGort/rpci-region-segmentation, licence MIT).
 Usage recherche uniquement, pas d'usage clinique.
+
+Formats acceptés
+- Scanner réel : NIfTI (.nii, .nii.gz), DICOM (.zip, ou plusieurs fichiers .dcm), MHA/MHD, NRRD.
+- Mode expérimental (résultat approximatif) : vidéo (mp4, avi, mov, mkv, webm, gif)
+  ou série d'images (png, jpg, bmp, tif, ou un .zip d'images), avec les dimensions indiquées
+  par l'utilisateur.
+- Refusés avec explication : une seule image, fichiers audio (mp3, wav…), documents.
 """
 import os, glob, shutil, tempfile, zipfile, subprocess
 import numpy as np
@@ -38,9 +45,17 @@ REGIONS = ["0 - Centrale", "1 - Hypochondre droit", "2 - Épigastre", "3 - Hypoc
 _cmap = matplotlib.colormaps["tab20"].resampled(14)
 COULEURS = (np.array([_cmap(i)[:3] for i in range(14)]) * 255).astype(np.uint8)  # label 1..13
 
+EXT_NIFTI = (".nii", ".nii.gz")
+EXT_ITK = (".mha", ".mhd", ".nrrd", ".nhdr")
+EXT_VIDEO = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".wmv", ".gif")
+EXT_IMAGE = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+EXT_AUDIO = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".wma", ".opus")
+EXT_DOC = (".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".txt")
+
 # ---------------------------------------------------------------- modèle (chargé une seule fois)
 from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 from nnunetv2.imageio.simpleitk_reader_writer import SimpleITKIO
+import SimpleITK as sitk
 
 predicteur = nnUNetPredictor(tile_step_size=0.5, use_gaussian=True, use_mirroring=GPU,
                              device=torch.device("cuda" if GPU else "cpu"), verbose=False,
@@ -49,25 +64,170 @@ predicteur.initialize_from_trained_model_folder(
     MODELE, use_folds=(0, 1, 2, 3, 4) if GPU else (0,), checkpoint_name="checkpoint_final.pth")
 
 
-# ---------------------------------------------------------------- outils
-def preparer_entree(chemin, dossier):
-    """Accepte un .nii/.nii.gz ou un .zip de série DICOM ; renvoie un .nii.gz."""
-    if chemin.endswith((".nii", ".nii.gz")):
+# ---------------------------------------------------------------- lecture des fichiers
+def ext(chemin):
+    c = chemin.lower()
+    return ".nii.gz" if c.endswith(".nii.gz") else os.path.splitext(c)[1]
+
+
+def est_dicom(chemin):
+    try:
+        with open(chemin, "rb") as f:
+            f.seek(128)
+            return f.read(4) == b"DICM"
+    except OSError:
+        return False
+
+
+def dicom_vers_nifti(dossier_dicom, dossier):
+    c = os.path.join(dossier, "conv"); os.makedirs(c, exist_ok=True)
+    try:
+        subprocess.run(["dcm2niix", "-z", "y", "-f", "serie_%s", "-o", c, dossier_dicom], capture_output=True)
+    except FileNotFoundError:
+        pass
+    series = sorted(glob.glob(os.path.join(c, "*.nii.gz")), key=os.path.getsize)
+    if series:
+        return series[-1]  # la plus grosse série = en général la série scanner complète
+    # solution de secours : lecture directe avec SimpleITK
+    lecteur = sitk.ImageSeriesReader()
+    ids = lecteur.GetGDCMSeriesIDs(dossier_dicom) or []
+    if not ids:
+        raise gr.Error("Aucune série DICOM lisible dans ces fichiers.")
+    noms = max((lecteur.GetGDCMSeriesFileNames(dossier_dicom, i) for i in ids), key=len)
+    lecteur.SetFileNames(noms)
+    sortie = os.path.join(c, "serie.nii.gz")
+    sitk.WriteImage(lecteur.Execute(), sortie)
+    return sortie
+
+
+def lire_video(chemin):
+    import cv2
+    images = []
+    cap = cv2.VideoCapture(chemin)
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        images.append(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY))
+    cap.release()
+    if not images and chemin.lower().endswith(".gif"):
+        from PIL import Image, ImageSequence
+        images = [np.array(fr.convert("L")) for fr in ImageSequence.Iterator(Image.open(chemin))]
+    return images
+
+
+def lire_images(chemins):
+    from PIL import Image
+    return [np.array(Image.open(c).convert("L")) for c in sorted(chemins, key=lambda p: os.path.basename(p).lower())]
+
+
+def images_vers_nifti(images, dossier, largeur_cm, hauteur_cm, sens, centre, largeur_fen):
+    """Mode expérimental : reconstruit un volume 3D à partir des images d'écran."""
+    import cv2
+    if len(images) < 20:
+        raise gr.Error(f"Seulement {len(images)} image(s) : il en faut au moins 20, couvrant tout l'abdomen "
+                       "(du diaphragme au pelvis).")
+    h, w = images[0].shape
+    images = [cv2.resize(im, (w, h)) if im.shape != (h, w) else im for im in images]
+    pile = np.stack(images, 0)                                  # (coupes, lignes, colonnes)
+    # supprime les images répétées (défilement plus lent que la vidéo)
+    garder = [0] + [i for i in range(1, len(pile)) if np.abs(pile[i].astype(int) - pile[i - 1]).mean() > 0.5]
+    pile = pile[garder]
+    if len(pile) > 400:                                         # limite la mémoire
+        pile = pile[np.linspace(0, len(pile) - 1, 400).astype(int)]
+    # recadre automatiquement les bords noirs
+    masque = pile.max(0) > 25
+    lignes, cols = np.where(masque.any(1))[0], np.where(masque.any(0))[0]
+    if len(lignes) and len(cols):
+        pile = pile[:, lignes[0]:lignes[-1] + 1, cols[0]:cols[-1] + 1]
+    # réduit si l'image est très grande
+    n, h, w = pile.shape
+    k = max(1, int(np.ceil(max(h, w) / 512)))
+    if k > 1:
+        pile = np.stack([cv2.resize(p, (w // k, h // k), interpolation=cv2.INTER_AREA) for p in pile])
+    n, h, w = pile.shape
+    # niveaux de gris -> unités Hounsfield approximatives, selon la fenêtre d'affichage
+    hu = pile.astype(np.float32) / 255 * largeur_fen + (centre - largeur_fen / 2)
+    if sens.startswith("Du haut"):
+        hu = hu[::-1]                                           # on veut les coupes du bas vers le haut
+    vol = np.transpose(hu, (2, 1, 0))[::-1, ::-1, :]            # écran radiologique -> orientation RAS
+    # taille du pixel : largeur du corps (plus grande zone claire) mesurée sur les coupes
+    corps_px = 0
+    for p in pile[::max(1, n // 40)]:
+        nb, _, stats, _ = cv2.connectedComponentsWithStats((p > 25).astype(np.uint8))
+        if nb > 1:
+            corps_px = max(corps_px, int(stats[1:, cv2.CC_STAT_WIDTH][np.argmax(stats[1:, cv2.CC_STAT_AREA])]))
+    pixel_mm = largeur_cm * 10 / (corps_px or w)
+    coupe_mm = hauteur_cm * 10 / n
+    sortie = os.path.join(dossier, "scanner_0000.nii.gz")
+    nib.save(nib.Nifti1Image(np.ascontiguousarray(vol), np.diag([pixel_mm, pixel_mm, coupe_mm, 1.0])), sortie)
+    return sortie, n
+
+
+def preparer_entree(fichiers, dossier, largeur_cm, hauteur_cm, sens, centre, largeur_fen):
+    """Renvoie (chemin .nii.gz, message, est_experimental)."""
+    # décompresse les .zip et rassemble tous les fichiers
+    tous = []
+    for f in fichiers:
+        if ext(f) == ".zip":
+            d = os.path.join(dossier, "zip_" + str(len(tous)))
+            zipfile.ZipFile(f).extractall(d)
+            tous += [p for p in glob.glob(os.path.join(d, "**", "*"), recursive=True)
+                     if os.path.isfile(p) and "__MACOSX" not in p and not os.path.basename(p).startswith(".")]
+        else:
+            tous.append(f)
+    if not tous:
+        raise gr.Error("Le fichier est vide.")
+    exts = {ext(p) for p in tous}
+
+    if exts & set(EXT_AUDIO):
+        raise gr.Error("C'est un fichier audio (mp3, wav…) : il ne contient aucune image. "
+                       "L'IA a besoin du scanner lui-même (DICOM, NIfTI) ou, à défaut, d'une vidéo du défilement des coupes.")
+    if exts <= set(EXT_DOC):
+        raise gr.Error("C'est un document (pdf, word…), pas un scanner. Exportez l'examen en DICOM depuis le PACS ou le CD du patient.")
+
+    nifti = [p for p in tous if ext(p) in EXT_NIFTI]
+    if nifti:
         sortie = os.path.join(dossier, "scanner_0000.nii.gz")
-        nib.save(nib.load(chemin), sortie)
-        return sortie
-    if chemin.endswith(".zip"):
-        d = os.path.join(dossier, "dicom"); c = os.path.join(dossier, "conv")
-        os.makedirs(c, exist_ok=True)
-        zipfile.ZipFile(chemin).extractall(d)
-        subprocess.run(["dcm2niix", "-z", "y", "-f", "serie_%s", "-o", c, d], capture_output=True)
-        series = sorted(glob.glob(os.path.join(c, "*.nii.gz")), key=os.path.getsize)
-        if not series:
-            raise gr.Error("Aucune série DICOM lisible dans le .zip.")
-        return series[-1]
-    raise gr.Error("Format non reconnu : envoyez un .nii.gz ou un .zip DICOM.")
+        nib.save(nib.load(nifti[0]), sortie)
+        return sortie, "Scanner NIfTI lu.", False
+
+    itk = [p for p in tous if ext(p) in (".mha", ".nrrd", ".mhd", ".nhdr")]
+    if itk:
+        sortie = os.path.join(dossier, "scanner_0000.nii.gz")
+        sitk.WriteImage(sitk.ReadImage(itk[0]), sortie)
+        return sortie, f"Scanner {ext(itk[0]).upper()[1:]} lu.", False
+
+    dicoms = [p for p in tous if ext(p) in (".dcm", ".ima", "") or est_dicom(p)]
+    dicoms = [p for p in dicoms if est_dicom(p) or ext(p) in (".dcm", ".ima")]
+    if dicoms:
+        d = os.path.join(dossier, "dicom"); os.makedirs(d, exist_ok=True)
+        for i, p in enumerate(dicoms):
+            shutil.copy(p, os.path.join(d, f"{i:05d}.dcm"))
+        return dicom_vers_nifti(d, dossier), f"Série DICOM lue ({len(dicoms)} fichiers).", False
+
+    videos = [p for p in tous if ext(p) in EXT_VIDEO]
+    if videos:
+        images = lire_video(videos[0])
+        if not images:
+            raise gr.Error("Impossible de lire cette vidéo.")
+        sortie, n = images_vers_nifti(images, dossier, largeur_cm, hauteur_cm, sens, centre, largeur_fen)
+        return sortie, f"Vidéo convertie en volume de {n} coupes.", True
+
+    images = [p for p in tous if ext(p) in EXT_IMAGE]
+    if len(images) == 1:
+        raise gr.Error("Une seule image ne suffit pas : l'IA travaille en 3D et a besoin de toute la série "
+                       "de coupes (du diaphragme au pelvis). Déposez le scanner en DICOM, une vidéo du défilement, "
+                       "ou toutes les images de la série.")
+    if images:
+        sortie, n = images_vers_nifti(lire_images(images), dossier, largeur_cm, hauteur_cm, sens, centre, largeur_fen)
+        return sortie, f"{len(images)} images converties en volume de {n} coupes.", True
+
+    raise gr.Error("Format non reconnu. Formats acceptés : DICOM (.zip ou .dcm), NIfTI (.nii.gz), MHA, NRRD, "
+                   "vidéo (mp4, avi, mov, gif…) ou série d'images (png, jpg).")
 
 
+# ---------------------------------------------------------------- affichage
 def vue(a):  # convention radiologique : antérieur en haut, droite du patient à gauche
     return np.fliplr(np.rot90(a))
 
@@ -77,9 +237,8 @@ def superposer(ct2d, sg2d, aspect=1.0):
     rgb = np.stack([g] * 3, -1)
     m = sg2d > 0
     rgb[m] = (0.55 * rgb[m] + 0.45 * COULEURS[sg2d[m]]).astype(np.uint8)
-    if aspect != 1.0:  # étire verticalement pour respecter l'épaisseur de coupe
-        rep = max(1, int(round(aspect)))
-        rgb = np.repeat(rgb, rep, axis=0)
+    if aspect >= 1.5:  # étire verticalement pour respecter l'épaisseur de coupe
+        rgb = np.repeat(rgb, int(round(aspect)), axis=0)
     k = max(1, 480 // max(rgb.shape[:2]))  # agrandit les petits scanners pour l'affichage
     return np.repeat(np.repeat(rgb, k, axis=0), k, axis=1)
 
@@ -94,12 +253,16 @@ def legende_html(df):
 
 
 # ---------------------------------------------------------------- analyse
-def analyser(fichier, progress=gr.Progress()):
-    if fichier is None:
-        raise gr.Error("Déposez d'abord un scanner.")
+def analyser(fichiers, largeur_cm, hauteur_cm, sens, centre, largeur_fen, progress=gr.Progress()):
+    if not fichiers:
+        raise gr.Error("Déposez d'abord un fichier.")
+    if not isinstance(fichiers, list):
+        fichiers = [fichiers]
+    fichiers = [f if isinstance(f, str) else f.name for f in fichiers]
     tmp = tempfile.mkdtemp()
-    progress(0.1, desc="Lecture du scanner")
-    entree = preparer_entree(fichier if isinstance(fichier, str) else fichier.name, tmp)
+    progress(0.1, desc="Lecture du fichier")
+    entree, message, experimental = preparer_entree(fichiers, tmp, float(largeur_cm), float(hauteur_cm),
+                                                     sens, float(centre), float(largeur_fen))
 
     progress(0.3, desc="L'IA colorie les régions (1 à 5 min)")
     io = SimpleITKIO()
@@ -126,7 +289,12 @@ def analyser(fichier, progress=gr.Progress()):
     etat = {"ct": ct, "sg": sg}
     curseur = gr.Slider(minimum=0, maximum=ct.shape[2] - 1, step=1, value=z, visible=True,
                         label="Faire défiler les coupes axiales (bas → haut)")
-    return axiale, coronale, legende_html(df), [sortie_seg, csv], etat, curseur
+    statut = f"✅ {message}"
+    if experimental:
+        statut += ("  \n⚠️ **Mode expérimental** : volume reconstruit à partir d'images d'écran. Les densités, "
+                   "la taille des pixels et l'épaisseur des coupes sont estimées à partir de vos réglages : "
+                   "le résultat est **approximatif** et ne remplace pas l'analyse du vrai scanner (DICOM).")
+    return statut, axiale, coronale, legende_html(df), [sortie_seg, csv], etat, curseur
 
 
 def changer_coupe(z, etat):
@@ -140,15 +308,28 @@ def changer_coupe(z, etat):
 with gr.Blocks(title="rPCI-Regions") as app:
     gr.Markdown(
         "# rPCI-Regions\n"
-        "Déposez un scanner abdominal **au temps portal** (`.nii.gz`, ou `.zip` d'une série DICOM). "
-        "L'IA colorie les **13 régions du PCI** (modèle de Gort et al. 2026). "
-        "Elle ne détecte pas les nodules.  \n"
-        "⚠️ Outil de recherche, pas d'usage clinique. N'envoyez que des scanners **anonymisés**."
+        "Déposez un scanner abdominal **au temps portal**. L'IA colorie les **13 régions du PCI** "
+        "(modèle de Gort et al. 2026). Elle ne détecte pas les nodules.  \n"
+        "**Le mieux :** le vrai scanner en DICOM (.zip ou fichiers .dcm), NIfTI, MHA ou NRRD.  \n"
+        "**Mode expérimental :** vidéo du défilement des coupes (mp4, mov, gif…) ou série d'images (png, jpg).  \n"
+        "⚠️ Outil de recherche, pas d'usage clinique. N'envoyez que des fichiers **anonymisés**."
         + ("" if GPU else "  \n*Mode sans GPU : un seul modèle, environ 3 minutes par scanner.*"))
     with gr.Row():
         with gr.Column(scale=1):
-            fichier = gr.File(label="Scanner", file_types=[".gz", ".nii", ".zip"])
+            fichiers = gr.File(label="Scanner, vidéo ou images", file_count="multiple")
+            with gr.Accordion("Réglages pour une vidéo ou des images (mode expérimental)", open=False):
+                gr.Markdown("La vidéo doit montrer **uniquement l'image** (enregistrement d'écran de la visionneuse, "
+                            "zoomée), en coupes axiales, **du diaphragme jusqu'au pelvis**. Une vidéo filmée au "
+                            "téléphone donnera un résultat peu fiable.")
+                largeur_cm = gr.Number(value=34, label="Largeur du patient, de la peau d'un flanc à l'autre, au plus large (cm) — à mesurer avec la règle de la visionneuse")
+                hauteur_cm = gr.Number(value=30, label="Hauteur couverte par le défilement (cm), du diaphragme au pelvis")
+                sens = gr.Radio(["Du haut (diaphragme) vers le bas", "Du bas (pelvis) vers le haut"],
+                                value="Du haut (diaphragme) vers le bas", label="Sens du défilement")
+                with gr.Row():
+                    centre = gr.Number(value=40, label="Fenêtre : centre (UH)")
+                    largeur_fen = gr.Number(value=400, label="Fenêtre : largeur (UH)")
             bouton = gr.Button("Analyser", variant="primary")
+            statut = gr.Markdown()
             legende = gr.HTML()
             telechargements = gr.File(label="Résultats à télécharger", file_count="multiple")
         with gr.Column(scale=2):
@@ -157,7 +338,8 @@ with gr.Blocks(title="rPCI-Regions") as app:
                 im_coronale = gr.Image(label="Coupe coronale", type="numpy")
             curseur = gr.Slider(visible=False)
     etat = gr.State()
-    bouton.click(analyser, [fichier], [im_axiale, im_coronale, legende, telechargements, etat, curseur])
+    bouton.click(analyser, [fichiers, largeur_cm, hauteur_cm, sens, centre, largeur_fen],
+                 [statut, im_axiale, im_coronale, legende, telechargements, etat, curseur])
     curseur.change(changer_coupe, [curseur, etat], [im_axiale])
 
 if __name__ == "__main__":

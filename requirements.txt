@@ -4,3 +4,6 @@ pandas
 matplotlib
 gradio
 dcm2niix
+SimpleITK
+opencv-python-headless
+pillow

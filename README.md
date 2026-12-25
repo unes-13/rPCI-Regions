@@ -9,7 +9,10 @@ Elle s'appuie sur le modèle d'IA publié par **Gort et al. 2026** (nnU-Net, Dic
 ![Aperçu](apercu.png)
 
 ## Ce que fait l'application
-1. Vous déposez un scanner (`.nii.gz`, ou `.zip` d'une série DICOM).
+1. Vous déposez un fichier :
+   - **le vrai scanner (recommandé)** : DICOM (`.zip` ou fichiers `.dcm`), NIfTI (`.nii.gz`), MHA ou NRRD ;
+   - **mode expérimental** : une vidéo du défilement des coupes (mp4, mov, avi, gif…) ou une série d'images (png, jpg, ou un `.zip` d'images), avec la largeur du patient et la hauteur couverte. Le résultat est approximatif.
+   - Une seule photo et les fichiers audio sont refusés, avec une explication.
 2. L'IA découpe l'abdomen en 13 régions PCI.
 3. Vous voyez les coupes axiale et coronale coloriées, avec un curseur pour faire défiler les coupes.
 4. Vous téléchargez le fichier des régions (`regions_PCI.nii.gz`) et le tableau des volumes (`volumes_regions.csv`).
