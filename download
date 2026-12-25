@@ -1,0 +1,5 @@
+nnUNet_raw/
+nnUNet_preprocessed/
+nnUNet_results/
+*.zip
+__pycache__/
